@@ -532,7 +532,7 @@ class BotInstance:
             "--output-format", "stream-json",
             "--verbose",
             "--allowedTools", self.allowed_tools,
-            "--disallowedTools", "AskUserQuestion,EnterPlanMode,ExitPlanMode",
+            "--disallowedTools", "AskUserQuestion,EnterPlanMode,ExitPlanMode,CronCreate,CronList,CronDelete",
         ]
         if session_id:
             args.extend(["--resume", session_id])
