@@ -4,3 +4,7 @@ sessions_*.json
 downloads_*/
 __pycache__/
 bots_config.yaml
+jobs_*.json
+jobs_*.lock
+jobs_*.tmp
+logs/

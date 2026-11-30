@@ -14,6 +14,7 @@ bots:
     # allowed_tools: "Bash,Read,Write,Edit,Glob,Grep,WebFetch,WebSearch,Skill,Task"
     # verbose: true                    # Set to false to suppress tool-usage status messages
     # multi_session: true              # Enable multiple sessions per chat via reply threading
+    # daily_session: true              # With multi_session: the first plain message of a new day (from 04:00) starts a fresh session
 
   # Add more bots by uncommenting and filling in:
   # - name: code

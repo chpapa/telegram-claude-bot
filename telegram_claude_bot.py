@@ -7,9 +7,11 @@ Configuration is read from bots_config.yaml.
 """
 
 import asyncio
+import datetime as dt
 import html as html_mod
 import json
 import logging
+import os
 import re
 import signal
 import sys
@@ -17,20 +19,25 @@ import time
 from pathlib import Path
 
 import yaml
-from telegram import Message, ReplyParameters, Update
-from telegram.error import NetworkError, TimedOut
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Message, ReplyParameters, Update
+from telegram.error import BadRequest, NetworkError, TimedOut
 from telegram.ext import (
     Application,
+    CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
     MessageHandler,
     filters,
 )
 
+import tgjobs
+
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     level=logging.INFO,
 )
+# httpx logs every request URL at INFO, and the URL holds the bot token.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 # --- Markdown to Telegram HTML (module-level, no per-bot state) ---
@@ -234,34 +241,40 @@ async def _retry_on_network_error(coro_factory, retries=NETWORK_RETRY_DELAYS, re
 
 
 async def send_long_message(
-    update: Update, text: str, reply_to_message_id: int | None = None
-) -> Message | None:
+    bot,
+    chat_id: int,
+    text: str,
+    quote_id: int | None = None,
+    quote_all: bool = False,
+    reply_markup=None,
+) -> list[Message]:
     """Send a message with markdown→HTML formatting, falling back to plain text.
 
-    If reply_to_message_id is given, the first chunk quotes that message and
-    the first sent Message is returned so callers can record its ID for session
-    routing. Otherwise, every chunk quotes the triggering user message.
+    quote_id is the message to quote: the first chunk quotes it, or every chunk
+    when quote_all is set. reply_markup goes on the last chunk. Returns the sent
+    messages so callers can record their IDs for session routing.
     """
-    # Threading mode: only the first chunk gets reply params.
-    # Regular mode: every chunk quotes the triggering message.
-    anchor_id = reply_to_message_id if reply_to_message_id is not None else update.message.message_id
-    first_sent: Message | None = None
+    chunks = _split_text(text)
+    sent_msgs: list[Message] = []
 
-    for i, chunk in enumerate(_split_text(text)):
+    for i, chunk in enumerate(chunks):
         html_chunk = markdown_to_telegram_html(chunk)
-        use_reply = (reply_to_message_id is None) or (i == 0)
-        rp = ReplyParameters(message_id=anchor_id, allow_sending_without_reply=True) if use_reply else None
+        use_reply = quote_id is not None and (quote_all or i == 0)
+        rp = ReplyParameters(message_id=quote_id, allow_sending_without_reply=True) if use_reply else None
+        markup = reply_markup if i == len(chunks) - 1 else None
         try:
             sent = await _retry_on_network_error(
-                lambda c=html_chunk, r=rp: update.message.chat.send_message(
-                    c, parse_mode="HTML", reply_parameters=r
+                lambda c=html_chunk, r=rp, m=markup: bot.send_message(
+                    chat_id, c, parse_mode="HTML", reply_parameters=r, reply_markup=m
                 )
             )
         except NetworkError:
             logger.warning("HTML send failed after retries, trying plain text")
             try:
                 sent = await _retry_on_network_error(
-                    lambda c=chunk, r=rp: update.message.chat.send_message(c, reply_parameters=r)
+                    lambda c=chunk, r=rp, m=markup: bot.send_message(
+                        chat_id, c, reply_parameters=r, reply_markup=m
+                    )
                 )
             except NetworkError:
                 raise NetworkError(
@@ -269,11 +282,10 @@ async def send_long_message(
                 )
         except Exception:
             logger.warning("HTML send failed, falling back to plain text")
-            sent = await update.message.chat.send_message(chunk, reply_parameters=rp)
-        if first_sent is None:
-            first_sent = sent
+            sent = await bot.send_message(chat_id, chunk, reply_parameters=rp, reply_markup=markup)
+        sent_msgs.append(sent)
 
-    return first_sent
+    return sent_msgs
 
 
 async def _check_busy(lock: asyncio.Lock, update: Update, session_key: str | None = None) -> bool:
@@ -306,7 +318,11 @@ BOT_COMMANDS = [
     ("start", "Show help"),
     ("new", "Start a fresh session"),
     ("session", "Show current session ID"),
+    ("jobs", "List and control scheduled jobs"),
 ]
+
+TGJOBS_PATH = Path(__file__).parent / "tgjobs.py"
+SCHEDULER_POLL_SECS = 5
 
 
 # --- BotInstance ---
@@ -329,6 +345,7 @@ class BotInstance:
         allowed_tools: str = DEFAULT_ALLOWED_TOOLS,
         verbose: bool = True,
         multi_session: bool = False,
+        daily_session: bool = False,
     ):
         self.name = name
         self.token = token
@@ -339,6 +356,7 @@ class BotInstance:
         self.allowed_tools = allowed_tools
         self.verbose = verbose
         self.multi_session = multi_session
+        self.daily_session = daily_session
 
         base = Path(__file__).parent
         self.sessions_file = base / f"sessions_{name}.json"
@@ -349,6 +367,12 @@ class BotInstance:
         self._telegram_to_claude_cmd: dict[str, str] = {}
         self._sessions: dict | None = None
         self._app: Application | None = None
+
+        self.jobs = tgjobs.JobStore(name, base)
+        self._running_jobs: set[str] = set()
+        self._job_held: set[tuple[int, str]] = set()   # session locks held by a scheduled job
+        self._tasks: set[asyncio.Task] = set()
+        self._sched_task: asyncio.Task | None = None
 
         self._log = logging.getLogger(f"{__name__}.{name}")
 
@@ -425,16 +449,24 @@ class BotInstance:
         if self._sessions is not None:
             self.save_sessions(self._sessions)
 
-    def create_new_session(self, chat_id: int) -> str:
-        """Allocate a new session key, set it as active, and return it."""
+    def create_new_session(self, chat_id: int, activate: bool = True) -> str:
+        """Allocate a new session key and return it. With activate, plain
+        (non-reply) messages go to it from now on."""
         data = self._get_chat_data(chat_id)
         n = data["next_key"]
         key = f"s{n}"
         data["sessions"][key] = None
-        data["active"] = key
         data["next_key"] = n + 1
+        if activate:
+            data["active"] = key
+            data["active_day"] = tgjobs.day_of(dt.datetime.now()).isoformat()
         self._flush_sessions()
         return key
+
+    def session_for_bot_message(self, chat_id: int, msg_id: int) -> str:
+        """Session a bot message belongs to; the active session if unknown."""
+        data = self._get_chat_data(chat_id)
+        return data["msg_map"].get(str(msg_id), data["active"])
 
     def resolve_session_key(self, chat_id: int, message) -> str:
         """Determine which session key to use for an incoming message.
@@ -447,6 +479,15 @@ class BotInstance:
             reply_id = str(message.reply_to_message.message_id)
             if reply_id in data["msg_map"]:
                 return data["msg_map"][reply_id]
+        if self.daily_session:
+            # First plain message of a new day starts a fresh active session,
+            # so a day-scoped assistant does not resume yesterday's context.
+            today = tgjobs.day_of(dt.datetime.now()).isoformat()
+            if data.get("active_day") != today:
+                if data["sessions"].get(data["active"]):
+                    return self.create_new_session(chat_id)
+                data["active_day"] = today
+                self._flush_sessions()
         return data["active"]
 
     def record_bot_message(self, chat_id: int, msg_id: int, session_key: str) -> None:
@@ -478,9 +519,12 @@ class BotInstance:
     # --- Claude CLI ---
 
     async def call_claude(
-        self, message: str, session_id: str | None = None, chat=None
+        self, message: str, session_id: str | None = None, chat=None, env: dict | None = None
     ) -> tuple[str, str | None]:
-        """Call Claude CLI with streaming output and return (response_text, session_id)."""
+        """Call Claude CLI with streaming output and return (response_text, session_id).
+
+        With chat=None the call is silent: no typing indicator, no tool status.
+        """
         args = [
             self.claude_bin,
             "--print",
@@ -500,6 +544,7 @@ class BotInstance:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             cwd=self.working_dir,
+            env={**os.environ, **(env or {})},
         )
 
         typing_task = None
@@ -621,54 +666,162 @@ class BotInstance:
         In single-session mode, session_key is ignored and the flat per-chat
         session is used.
         """
+        # Lets Claude schedule prompts back into this chat (see tgjobs.py).
+        env = {
+            "TGBOT_NAME": self.name,
+            "TGBOT_CHAT_ID": str(chat_id),
+            "TGBOT_SESSION": session_key or "main",
+            "TGJOBS": str(TGJOBS_PATH),
+        }
         if self.multi_session:
             session_uuid = self.get_session_uuid(chat_id, session_key)
-            result, new_uuid = await self.call_claude(message, session_uuid, chat=chat)
+            result, new_uuid = await self.call_claude(message, session_uuid, chat=chat, env=env)
             if session_uuid and result.startswith("Claude error"):
                 self._log.info(
                     f"Retrying without session for key={session_key} in chat {chat_id}"
                 )
                 self.set_session_uuid(chat_id, session_key, None)
-                result, new_uuid = await self.call_claude(message, None, chat=chat)
+                result, new_uuid = await self.call_claude(message, None, chat=chat, env=env)
             if new_uuid:
                 self.set_session_uuid(chat_id, session_key, new_uuid)
             return result, new_uuid
         else:
             session_id = self.get_session_id(chat_id)
-            result, new_session_id = await self.call_claude(message, session_id, chat=chat)
+            result, new_session_id = await self.call_claude(message, session_id, chat=chat, env=env)
             if session_id and result.startswith("Claude error"):
                 self._log.info(f"Retrying without session for chat {chat_id}")
                 self.clear_session(chat_id)
-                result, new_session_id = await self.call_claude(message, None, chat=chat)
+                result, new_session_id = await self.call_claude(message, None, chat=chat, env=env)
             if new_session_id:
                 self.set_session_id(chat_id, new_session_id)
             return result, new_session_id
 
-    async def _invoke_claude(self, update: Update, chat_id: int, text: str, session_key: str | None = None) -> None:
-        """Call Claude, send the response, and record the bot message for session routing."""
-        if self.multi_session:
-            result, _ = await self.call_claude_with_retry(
-                text, chat_id, session_key, chat=update.message.chat
+    async def _invoke_claude(
+        self, chat, chat_id: int, text: str, session_key: str | None = None, quote_id: int | None = None
+    ) -> None:
+        """Call Claude and send the response."""
+        result, _ = await self.call_claude_with_retry(text, chat_id, session_key, chat=chat)
+        await self._deliver(chat_id, result, session_key, quote_id=quote_id)
+
+    async def _deliver(
+        self,
+        chat_id: int,
+        text: str,
+        session_key: str | None,
+        quote_id: int | None = None,
+        buttons: list[str] | None = None,
+    ) -> None:
+        """Send a Claude response and record the bot messages for session routing."""
+        markup = None
+        if buttons:
+            markup = InlineKeyboardMarkup(
+                [[InlineKeyboardButton(label, callback_data=f"say:{i}") for i, label in enumerate(buttons)]]
             )
-            sent = await send_long_message(
-                update, result, reply_to_message_id=update.message.message_id
-            )
-            if sent:
-                self.record_bot_message(chat_id, sent.message_id, session_key)
-        else:
-            result, _ = await self.call_claude_with_retry(
-                text, chat_id, chat=update.message.chat
-            )
-            await send_long_message(update, result)
+        sent = await send_long_message(
+            self._app.bot, chat_id, text,
+            quote_id=quote_id, quote_all=not self.multi_session, reply_markup=markup,
+        )
+        if self.multi_session and sent:
+            # First chunk is what the user usually replies to; the last one carries the buttons.
+            for msg in {sent[0].message_id: sent[0], sent[-1].message_id: sent[-1]}.values():
+                self.record_bot_message(chat_id, msg.message_id, session_key)
 
     async def _run_with_lock(self, update: Update, chat_id: int, text: str) -> None:
         """Acquire the appropriate lock and invoke Claude."""
         session_key = self.resolve_session_key(chat_id, update.message) if self.multi_session else None
         lock = self.get_session_lock(chat_id, session_key)
-        if await _check_busy(lock, update, session_key):
-            return
+        # A scheduled job holding the session is not the user's doing: queue
+        # behind it instead of telling them to wait.
+        if (chat_id, session_key or "_") not in self._job_held:
+            if await _check_busy(lock, update, session_key):
+                return
         async with lock:
-            await self._invoke_claude(update, chat_id, text, session_key)
+            await self._invoke_claude(
+                update.message.chat, chat_id, text, session_key, quote_id=update.message.message_id
+            )
+
+    # --- Scheduled jobs (see tgjobs.py) ---
+
+    def _spawn(self, coro) -> None:
+        task = asyncio.create_task(coro)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
+    async def _scheduler_loop(self) -> None:
+        while True:
+            await asyncio.sleep(SCHEDULER_POLL_SECS)
+            try:
+                due, dropped = self.jobs.pop_due()
+            except Exception:
+                self._log.exception("Scheduler: could not read jobs")
+                continue
+            for job in dropped:
+                self._log.info(f"Job {job['id']} ({job['prompt']!r}) expired or too late, dropped")
+            for job in due:
+                self._spawn(self._run_job(job))
+
+    async def _run_job(self, job: dict) -> None:
+        """Send a job's prompt to Claude and post the reply, unless it is silent."""
+        job_id, chat_id, prompt = job["id"], job["chat_id"], job["prompt"]
+        if job_id in self._running_jobs:
+            self._log.info(f"Job {job_id} ({prompt!r}) still running, skipping this run")
+            return
+        self._running_jobs.add(job_id)
+        try:
+            session_key = None
+            if self.multi_session:
+                data = self._get_chat_data(chat_id)
+                session_key = job.get("session")
+                if session_key == "new":
+                    session_key = self.create_new_session(chat_id, activate=False)
+                elif session_key not in data["sessions"]:
+                    session_key = data["active"]
+            held = (chat_id, session_key or "_")
+            self._log.info(f"Job {job_id}: running {prompt!r} in session {session_key or 'main'}")
+            async with self.get_session_lock(chat_id, session_key):
+                self._job_held.add(held)
+                try:
+                    result, _ = await self.call_claude_with_retry(prompt, chat_id, session_key, chat=None)
+                finally:
+                    self._job_held.discard(held)
+            if result.strip().strip("`").lower().startswith(tgjobs.SILENT_MARK):
+                self._log.info(f"Job {job_id}: silent")
+                return
+            if result.startswith(("Claude error", "Claude timed out", "Claude returned an empty")):
+                result = f"Scheduled job `{prompt}` failed.\n{result}"
+            await self._deliver(chat_id, result, session_key, buttons=job.get("buttons"))
+        except Exception:
+            self._log.exception(f"Job {job_id} ({prompt!r}) failed")
+        finally:
+            self._running_jobs.discard(job_id)
+
+    def _render_jobs(self, chat_id: int) -> tuple[str, InlineKeyboardMarkup | None]:
+        """Text and buttons for the /jobs control panel."""
+        jobs = self.jobs.list(chat_id)
+        if not jobs:
+            return "No scheduled jobs.", None
+        lines, rows = ["<b>Scheduled jobs</b>"], []
+        for n, job in enumerate(jobs, 1):
+            if job["paused"]:
+                state = "⏸ paused"
+            else:
+                state = "next " + dt.datetime.fromisoformat(job["next_run"]).strftime("%H:%M")
+            lines.append(
+                f"{n}. <code>{html_mod.escape(job['prompt'])}</code>\n"
+                f"    {tgjobs.describe_schedule(job)} · {state}"
+            )
+            toggle = ("▶️ Resume", "resume") if job["paused"] else ("⏸ Pause", "pause")
+            rows.append([
+                InlineKeyboardButton(f"{toggle[0]} {n}", callback_data=f"job:{toggle[1]}:{job['id']}"),
+                InlineKeyboardButton(f"⚡ Run {n}", callback_data=f"job:run:{job['id']}"),
+                InlineKeyboardButton(f"🗑 Delete {n}", callback_data=f"job:del:{job['id']}"),
+            ])
+        if all(j["paused"] for j in jobs):
+            bulk = InlineKeyboardButton("▶️ Resume all", callback_data="job:resumeall:")
+        else:
+            bulk = InlineKeyboardButton("⏸ Pause all", callback_data="job:pauseall:")
+        rows.append([bulk, InlineKeyboardButton("🛑 Stop all", callback_data="job:delall:")])
+        return "\n".join(lines), InlineKeyboardMarkup(rows)
 
     # --- Slash command discovery ---
 
@@ -718,7 +871,10 @@ class BotInstance:
             user_id = update.effective_user.id
             if user_id not in self.authorized_user_ids:
                 self._log.warning(f"Unauthorized access attempt from user {user_id}")
-                await update.message.reply_text("Unauthorized.")
+                if update.callback_query:
+                    await update.callback_query.answer("Unauthorized.")
+                elif update.effective_message:
+                    await update.effective_message.reply_text("Unauthorized.")
                 return
             try:
                 return await func(update, context)
@@ -830,13 +986,82 @@ class BotInstance:
             await bot._run_with_lock(update, chat_id, user_text)
 
         @bot._authorized
+        async def cmd_jobs(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+            text, markup = bot._render_jobs(update.effective_chat.id)
+            await update.message.reply_text(text, parse_mode="HTML", reply_markup=markup)
+
+        @bot._authorized
+        async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+            query = update.callback_query
+            chat_id = update.effective_chat.id
+            kind, _, rest = (query.data or "").partition(":")
+
+            if kind == "job":
+                action, _, job_id = rest.partition(":")
+                note = ""
+                if action == "pause":
+                    bot.jobs.set_paused(chat_id, True, [job_id])
+                elif action == "resume":
+                    bot.jobs.set_paused(chat_id, False, [job_id])
+                elif action == "del":
+                    bot.jobs.remove(chat_id, ids=[job_id])
+                elif action == "pauseall":
+                    bot.jobs.set_paused(chat_id, True)
+                elif action == "resumeall":
+                    bot.jobs.set_paused(chat_id, False)
+                elif action == "delall":
+                    note = f"Stopped {len(bot.jobs.remove(chat_id, everything=True))} job(s)."
+                elif action == "run":
+                    job = bot.jobs.take(chat_id, job_id)
+                    if job:
+                        bot._spawn(bot._run_job(job))
+                        note = "Running now."
+                    else:
+                        note = "That job no longer exists."
+                await query.answer(note)
+                text, markup = bot._render_jobs(chat_id)
+                try:
+                    await query.edit_message_text(text, parse_mode="HTML", reply_markup=markup)
+                except BadRequest:
+                    pass  # panel unchanged
+
+            elif kind == "say":
+                # Quick-reply button under a job's message: send its label to
+                # that message's session, as if the user had typed it.
+                label = next(
+                    (b.text for row in (query.message.reply_markup.inline_keyboard if query.message.reply_markup else [])
+                     for b in row if b.callback_data == query.data),
+                    None,
+                )
+                if not label:
+                    await query.answer("This button has expired.")
+                    return
+                msg_id = query.message.message_id
+                session_key = bot.session_for_bot_message(chat_id, msg_id) if bot.multi_session else None
+                lock = bot.get_session_lock(chat_id, session_key)
+                if lock.locked() and (chat_id, session_key or "_") not in bot._job_held:
+                    await query.answer("Still processing the previous message. Try again in a moment.")
+                    return
+                await query.answer(label)
+                try:
+                    await query.edit_message_reply_markup(None)
+                except BadRequest:
+                    pass
+                async with lock:
+                    await bot._invoke_claude(query.message.chat, chat_id, label, session_key, quote_id=msg_id)
+
+            else:
+                await query.answer()
+
+        @bot._authorized
         async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             if bot.multi_session:
                 await update.message.reply_text(
                     "Claude Code bot ready.\n\n"
                     "Send any message to chat with Claude.\n"
                     "/new - Create a new session (old sessions are kept)\n"
-                    "/session - List all sessions\n\n"
+                    "/session - List all sessions\n"
+                    "/jobs - List and control scheduled jobs\n\n"
                     "Reply to a bot message to continue that session thread."
                 )
             else:
@@ -844,7 +1069,8 @@ class BotInstance:
                     "Claude Code bot ready.\n\n"
                     "Send any message to chat with Claude.\n"
                     "/new - Start a fresh session\n"
-                    "/session - Show current session ID"
+                    "/session - Show current session ID\n"
+                    "/jobs - List and control scheduled jobs"
                 )
 
         return {
@@ -855,19 +1081,25 @@ class BotInstance:
             "cmd_session": cmd_session,
             "handle_claude_command": handle_claude_command,
             "cmd_start": cmd_start,
+            "cmd_jobs": cmd_jobs,
+            "handle_callback": handle_callback,
         }
 
     # --- Lifecycle ---
 
     async def build_and_start(self) -> None:
         """Build the Application, register handlers, and start polling."""
-        app = Application.builder().token(self.token).build()
+        # Concurrent updates: /jobs, buttons and other sessions stay responsive
+        # while Claude works. Per-session locks serialize the Claude calls.
+        app = Application.builder().token(self.token).concurrent_updates(True).build()
 
         handlers = self._make_handlers()
 
         app.add_handler(CommandHandler("start", handlers["cmd_start"]))
         app.add_handler(CommandHandler("new", handlers["cmd_new"]))
         app.add_handler(CommandHandler("session", handlers["cmd_session"]))
+        app.add_handler(CommandHandler("jobs", handlers["cmd_jobs"]))
+        app.add_handler(CallbackQueryHandler(handlers["handle_callback"]))
         app.add_handler(MessageHandler(filters.COMMAND, handlers["handle_claude_command"]))
         app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handlers["handle_message"]))
         app.add_handler(MessageHandler(filters.Document.ALL, handlers["handle_document"]))
@@ -916,6 +1148,7 @@ class BotInstance:
 
         await app.updater.start_polling(drop_pending_updates=True)
         await app.start()
+        self._sched_task = asyncio.create_task(self._scheduler_loop())
 
         self._log.info(
             f"Bot '{self.name}' started (authorized users: {self.authorized_user_ids})"
@@ -936,6 +1169,8 @@ class BotInstance:
         """Gracefully shut down the bot."""
         if self._app:
             self._log.info(f"Stopping bot '{self.name}'...")
+            if self._sched_task:
+                self._sched_task.cancel()
             await self._app.updater.stop()
             await self._app.stop()
             await self._app.shutdown()
@@ -982,6 +1217,7 @@ def load_config() -> list[BotInstance]:
         allowed_tools = bot_cfg.get("allowed_tools", BotInstance.DEFAULT_ALLOWED_TOOLS)
         verbose = bot_cfg.get("verbose", True)
         multi_session = bot_cfg.get("multi_session", False)
+        daily_session = bot_cfg.get("daily_session", False)
 
         instances.append(BotInstance(
             name=name,
@@ -993,6 +1229,7 @@ def load_config() -> list[BotInstance]:
             allowed_tools=allowed_tools,
             verbose=verbose,
             multi_session=multi_session,
+            daily_session=daily_session,
         ))
 
     return instances
