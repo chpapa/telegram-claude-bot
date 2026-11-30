@@ -322,6 +322,20 @@ BOT_COMMANDS = [
 ]
 
 TGJOBS_PATH = Path(__file__).parent / "tgjobs.py"
+
+# Appended to every Claude call. Skills keep their own Telegram sections, but
+# Claude tends to follow a skill's main steps (CronCreate, background agents)
+# and miss them, so the bot states the runtime rules up front.
+TELEGRAM_SYSTEM_PROMPT = """\
+You are running under a Telegram bot. Each user message starts a new one-shot \
+`claude --print` process that exits when you reply. Nothing survives between turns:
+- Session cron (CronCreate, CronList, CronDelete) is unavailable. To schedule or \
+repeat a prompt, or to list or cancel scheduled prompts, run `"$TGJOBS"` with Bash \
+(`"$TGJOBS" --help`). When a skill says CronCreate/CronList/CronDelete, use the \
+`$TGJOBS` equivalent; never tell the user scheduling is impossible.
+- Background agents and SendMessage do not outlive the turn. Run subagents in the \
+foreground; to hand work to another session use `"$TGJOBS" add --now --session KEY|new`.
+- If a skill has a "Telegram" section, it overrides the skill's other steps."""
 SCHEDULER_POLL_SECS = 5
 
 
@@ -533,6 +547,7 @@ class BotInstance:
             "--verbose",
             "--allowedTools", self.allowed_tools,
             "--disallowedTools", "AskUserQuestion,EnterPlanMode,ExitPlanMode,CronCreate,CronList,CronDelete",
+            "--append-system-prompt", TELEGRAM_SYSTEM_PROMPT,
         ]
         if session_id:
             args.extend(["--resume", session_id])
