@@ -335,7 +335,26 @@ repeat a prompt, or to list or cancel scheduled prompts, run `"$TGJOBS"` with Ba
 `$TGJOBS` equivalent; never tell the user scheduling is impossible.
 - Background agents and SendMessage do not outlive the turn. Run subagents in the \
 foreground; to hand work to another session use `"$TGJOBS" add --now --session KEY|new`.
-- If a skill has a "Telegram" section, it overrides the skill's other steps."""
+- If a skill has a "Telegram" section, it overrides the skill's other steps.
+- AskUserQuestion is unavailable. When you ask the user to pick one option, end \
+the reply with `<buttons>First|Second|Third</buttons>` (2 to 4 short labels, \
+recommended first). Each becomes a tap-to-answer button that sends its label \
+back to you as the user's reply. List the options in the text too; skip the \
+tag for open or multi-select questions."""
+
+BUTTONS_RE = re.compile(r"<buttons>(.*?)</buttons>\s*$", re.DOTALL)
+MAX_BUTTONS = 6
+MAX_BUTTON_LEN = 60
+
+
+def extract_buttons(text: str) -> tuple[str, list[str]]:
+    """Strip a trailing <buttons>a|b|c</buttons> tag and return (text, labels)."""
+    m = BUTTONS_RE.search(text)
+    if not m:
+        return text, []
+    labels = [b.strip()[:MAX_BUTTON_LEN] for b in m.group(1).split("|")]
+    labels = list(dict.fromkeys(b for b in labels if b))[:MAX_BUTTONS]
+    return text[: m.start()].rstrip(), labels
 SCHEDULER_POLL_SECS = 5
 
 
@@ -727,11 +746,17 @@ class BotInstance:
         buttons: list[str] | None = None,
     ) -> None:
         """Send a Claude response and record the bot messages for session routing."""
+        text, asked = extract_buttons(text)
+        buttons = list(dict.fromkeys([*(buttons or []), *asked]))
         markup = None
         if buttons:
-            markup = InlineKeyboardMarkup(
-                [[InlineKeyboardButton(label, callback_data=f"say:{i}") for i, label in enumerate(buttons)]]
-            )
+            keys = [InlineKeyboardButton(label, callback_data=f"say:{i}") for i, label in enumerate(buttons)]
+            # Short pairs fit side by side; otherwise one per row so phones don't truncate.
+            if len(keys) <= 2 and all(len(b) <= 16 for b in buttons):
+                rows = [keys]
+            else:
+                rows = [[k] for k in keys]
+            markup = InlineKeyboardMarkup(rows)
         sent = await send_long_message(
             self._app.bot, chat_id, text,
             quote_id=quote_id, quote_all=not self.multi_session, reply_markup=markup,
@@ -1041,7 +1066,7 @@ class BotInstance:
                     pass  # panel unchanged
 
             elif kind == "say":
-                # Quick-reply button under a job's message: send its label to
+                # Quick-reply button (job or question): send its label to
                 # that message's session, as if the user had typed it.
                 label = next(
                     (b.text for row in (query.message.reply_markup.inline_keyboard if query.message.reply_markup else [])
