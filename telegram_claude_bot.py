@@ -360,6 +360,12 @@ SCHEDULER_POLL_SECS = 5
 
 # --- BotInstance ---
 
+def _is_unknown_session_error(result: str) -> bool:
+    """True if a call_claude error says --resume named a session the CLI has
+    no record of (as opposed to a transient API or network failure)."""
+    return result.startswith("Claude error") and "No conversation found with session ID" in result
+
+
 class BotInstance:
     """Encapsulates all per-bot state and handlers."""
 
@@ -707,25 +713,37 @@ class BotInstance:
             "TGBOT_SESSION": session_key or "main",
             "TGJOBS": str(TGJOBS_PATH),
         }
+        # Only a session id the CLI no longer knows is worth a fresh retry: it
+        # fails before the prompt runs, so nothing is executed twice. Any other
+        # failure (overload, usage limit, network) keeps the stored id, so the
+        # next message still resumes the conversation.
         if self.multi_session:
             session_uuid = self.get_session_uuid(chat_id, session_key)
             result, new_uuid = await self.call_claude(message, session_uuid, chat=chat, env=env)
-            if session_uuid and result.startswith("Claude error"):
+            if session_uuid and _is_unknown_session_error(result):
                 self._log.info(
-                    f"Retrying without session for key={session_key} in chat {chat_id}"
+                    f"Session {session_uuid} unknown to Claude; retrying without it "
+                    f"for key={session_key} in chat {chat_id}"
                 )
-                self.set_session_uuid(chat_id, session_key, None)
                 result, new_uuid = await self.call_claude(message, None, chat=chat, env=env)
+                if not new_uuid:
+                    # The old id is dead either way; don't resume it again.
+                    self.set_session_uuid(chat_id, session_key, None)
             if new_uuid:
                 self.set_session_uuid(chat_id, session_key, new_uuid)
             return result, new_uuid
         else:
             session_id = self.get_session_id(chat_id)
             result, new_session_id = await self.call_claude(message, session_id, chat=chat, env=env)
-            if session_id and result.startswith("Claude error"):
-                self._log.info(f"Retrying without session for chat {chat_id}")
-                self.clear_session(chat_id)
+            if session_id and _is_unknown_session_error(result):
+                self._log.info(
+                    f"Session {session_id} unknown to Claude; retrying without it "
+                    f"for chat {chat_id}"
+                )
                 result, new_session_id = await self.call_claude(message, None, chat=chat, env=env)
+                if not new_session_id:
+                    # The old id is dead either way; don't resume it again.
+                    self.clear_session(chat_id)
             if new_session_id:
                 self.set_session_id(chat_id, new_session_id)
             return result, new_session_id
