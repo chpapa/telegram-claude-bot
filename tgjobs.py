@@ -18,6 +18,22 @@ CLI (the bot sets TGBOT_NAME, TGBOT_CHAT_ID, TGBOT_SESSION and TGJOBS):
   $TGJOBS list [--json]
   $TGJOBS rm ID... | --match PREFIX | --all
   $TGJOBS pause [ID...] / resume [ID...]              # no ID = every job in this chat
+  $TGJOBS post --file feed.json                       # post a feed (see below)
+  tgjobs.py post --bot brief --file feed.json         # from outside the bot (cron)
+
+A feed is a list of items the bot posts one message each, so the user can reply
+to any of them (or tap "Read & summarize") to open a session about that item:
+
+  {"title": "Daily Brief 2026-12-21",          # optional, shown in session context
+   "header": "markdown",                       # optional first message (notifies)
+   "items": [{"title": "", "url": "", "summary": "",
+              "section": "", "byline": "",                 # optional
+              "sources": [{"name": "", "url": ""}],         # optional
+              "comments": [{"text": "", "url": ""}]}],      # optional
+   "more": [same item shape]}                  # optional, one list message
+
+Items past the first 20 move to "more". All but the header post silently.
+Outside the bot, --chat defaults to the bot's first authorized user.
 
 Options for add:
   --session KEY    session that receives the prompt. Default: the session that
@@ -240,6 +256,99 @@ class JobStore:
         return due, dropped
 
 
+# ---------- feeds ----------
+
+class FeedError(ValueError):
+    pass
+
+
+def validate_feed(feed: object) -> dict:
+    """Check a feed's shape and return it with only the known fields."""
+    if not isinstance(feed, dict):
+        raise FeedError("feed must be a JSON object")
+
+    def text(obj: dict, key: str, where: str, required: bool = False) -> str:
+        val = obj.get(key, "")
+        if val is None:
+            val = ""
+        if not isinstance(val, str):
+            raise FeedError(f"{where}.{key} must be a string")
+        if required and not val.strip():
+            raise FeedError(f"{where}.{key} is required")
+        return val.strip()
+
+    def links(obj: dict, key: str, label: str, where: str) -> list:
+        val = obj.get(key) or []
+        if not isinstance(val, list):
+            raise FeedError(f"{where}.{key} must be a list")
+        out = []
+        for i, link in enumerate(val):
+            w = f"{where}.{key}[{i}]"
+            if not isinstance(link, dict):
+                raise FeedError(f"{w} must be an object")
+            out.append({label: text(link, label, w, required=True), "url": text(link, "url", w)})
+        return out
+
+    def items(key: str) -> list:
+        val = feed.get(key) or []
+        if not isinstance(val, list):
+            raise FeedError(f"{key} must be a list")
+        out = []
+        for i, item in enumerate(val):
+            w = f"{key}[{i}]"
+            if not isinstance(item, dict):
+                raise FeedError(f"{w} must be an object")
+            clean = {"title": text(item, "title", w, required=True)}
+            for field in ("url", "summary", "section", "byline"):
+                if text(item, field, w):
+                    clean[field] = text(item, field, w)
+            for field, label in (("sources", "name"), ("comments", "text")):
+                if links(item, field, label, w):
+                    clean[field] = links(item, field, label, w)
+            out.append(clean)
+        return out
+
+    clean = {"title": text(feed, "title", "feed"), "header": text(feed, "header", "feed"),
+             "items": items("items"), "more": items("more")}
+    if not (clean["header"] or clean["items"] or clean["more"]):
+        raise FeedError("feed has no header, items or more")
+    return clean
+
+
+class Outbox:
+    """Feeds waiting to be posted, one file each in outbox_{name}/. The CLI
+    writes them; the bot claims a file by renaming it, so it posts only once."""
+
+    def __init__(self, bot_name: str, base: Path = BASE):
+        self.dir = base / f"outbox_{bot_name}"
+
+    def put(self, feed: dict, chat_id: int | None, now: dt.datetime | None = None) -> Path:
+        now = now or dt.datetime.now()
+        self.dir.mkdir(exist_ok=True)
+        name = f"{now.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}"
+        tmp = self.dir / f"{name}.tmp"
+        tmp.write_text(json.dumps({"chat_id": chat_id, "feed": feed}, indent=2))
+        path = self.dir / f"{name}.json"
+        tmp.rename(path)
+        return path
+
+    def claim(self) -> list[Path]:
+        """Rename waiting feeds to .sending and return them, oldest first."""
+        claimed = []
+        for path in sorted(self.dir.glob("*.json")):
+            target = path.with_suffix(".sending")
+            try:
+                path.rename(target)
+            except FileNotFoundError:
+                continue
+            claimed.append(target)
+        return claimed
+
+    def stale(self) -> list[Path]:
+        """Feeds a previous run claimed but never finished (the bot stopped)."""
+        return sorted(self.dir.glob("*.sending"))
+
+
 # ---------- CLI ----------
 
 def _parse_hhmm(text: str, now: dt.datetime) -> dt.datetime:
@@ -253,6 +362,28 @@ def _parse_hhmm(text: str, now: dt.datetime) -> dt.datetime:
 def _format_job(job: dict) -> str:
     state = "paused" if job["paused"] else "next " + _parse(job["next_run"]).strftime("%H:%M")
     return f"{job['id']}  {describe_schedule(job)}  {state}  session={job['session']}  {job['prompt']}"
+
+
+def _post(args: argparse.Namespace) -> int:
+    bot_name = args.bot or os.environ.get("TGBOT_NAME")
+    if not bot_name:
+        print("tgjobs: post needs --bot (not running under the Telegram bot).", file=sys.stderr)
+        return 2
+    chat_id = args.chat
+    if chat_id is None and os.environ.get("TGBOT_CHAT_ID") and bot_name == os.environ.get("TGBOT_NAME"):
+        chat_id = int(os.environ["TGBOT_CHAT_ID"])
+    try:
+        if args.text is not None:
+            raw = {"header": args.text}
+        else:
+            raw = json.loads(Path(args.file).read_text())
+        feed = validate_feed(raw)
+    except (OSError, json.JSONDecodeError, FeedError) as e:
+        print(f"tgjobs: bad feed: {e}", file=sys.stderr)
+        return 1
+    path = Outbox(bot_name).put(feed, chat_id)
+    print(f"queued {len(feed['items'])} item(s) + {len(feed['more'])} more for bot '{bot_name}': {path.name}")
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -281,7 +412,17 @@ def main(argv: list[str] | None = None) -> int:
         p = sub.add_parser(name, help=f"{name} jobs (no ID = all)")
         p.add_argument("ids", nargs="*")
 
+    p = sub.add_parser("post", help="post a feed of items, one message each")
+    src = p.add_mutually_exclusive_group(required=True)
+    src.add_argument("--file", help="feed JSON file (see tgjobs.py docstring)")
+    src.add_argument("--text", help="post a single markdown message instead")
+    p.add_argument("--bot", help="bot name (default: $TGBOT_NAME)")
+    p.add_argument("--chat", type=int, help="chat id (default: $TGBOT_CHAT_ID, else the bot's first user)")
+
     args = ap.parse_args(argv)
+
+    if args.cmd == "post":
+        return _post(args)
 
     bot_name = os.environ.get("TGBOT_NAME")
     chat = os.environ.get("TGBOT_CHAT_ID")

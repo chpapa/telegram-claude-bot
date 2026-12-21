@@ -19,8 +19,15 @@ import time
 from pathlib import Path
 
 import yaml
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Message, ReplyParameters, Update
-from telegram.error import BadRequest, NetworkError, TimedOut
+from telegram import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    LinkPreviewOptions,
+    Message,
+    ReplyParameters,
+    Update,
+)
+from telegram.error import BadRequest, NetworkError, RetryAfter, TimedOut
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -355,6 +362,100 @@ def extract_buttons(text: str) -> tuple[str, list[str]]:
     labels = [b.strip()[:MAX_BUTTON_LEN] for b in m.group(1).split("|")]
     labels = list(dict.fromkeys(b for b in labels if b))[:MAX_BUTTONS]
     return text[: m.start()].rstrip(), labels
+
+
+# --- Feeds (tgjobs post): one message per item, each a thread to reply to ---
+
+FEED_MAX_ITEMS = 20          # items past this go into the "more" message
+FEED_SEND_GAP = 1.1          # seconds between messages; Telegram allows ~1/s per chat
+FEED_KEEP = 300              # feed messages remembered per chat, for replies
+FEED_SUMMARIZE_LABEL = "📖 Read & summarize"
+FEED_SUMMARIZE_PROMPT = (
+    "Read the full article at {url} (WebFetch, or curl if that is blocked) and "
+    "summarize it for me: the key points, anything new or surprising, and why it "
+    "matters for my work. Keep it short enough to read on a phone."
+)
+FEED_DEDUP_DAYS = 7          # skip items whose link this chat got in the last N days
+_FEED_MAX_TEXT = 3500        # leave room under Telegram's 4096 for markup
+
+
+def _esc(text: str) -> str:
+    return html_mod.escape(text, quote=False)
+
+
+def _href(url: str) -> str:
+    return html_mod.escape(url, quote=True)
+
+
+def _link(label: str, url: str) -> str:
+    return f'<a href="{_href(url)}">{_esc(label)}</a>' if url else _esc(label)
+
+
+_TRACKING_PARAMS = re.compile(r"^(utm_\w+|ref|ref_src|fbclid|gclid|mc_cid|mc_eid)$", re.I)
+
+
+def normalize_url(url: str) -> str:
+    """A link's identity for de-duplication: no scheme, www, fragment,
+    tracking parameters or trailing slash; host in lower case."""
+    from urllib.parse import parse_qsl, urlencode, urlsplit
+    try:
+        parts = urlsplit(url.strip())
+    except ValueError:
+        return url.strip()
+    host = parts.netloc.lower().removeprefix("www.")
+    query = urlencode([(k, v) for k, v in parse_qsl(parts.query) if not _TRACKING_PARAMS.match(k)])
+    return f"{host}{parts.path.rstrip('/')}" + (f"?{query}" if query else "")
+
+
+def render_feed_item(item: dict) -> tuple[str, str]:
+    """(Telegram HTML, plain text for Claude's context) for one feed item."""
+    def build(with_comments: bool) -> str:
+        # Kept short for a phone: title link, byline, summary, comments. Section
+        # and sources stay in the plain text Claude gets when the user replies.
+        parts = [f"<b>{_link(item['title'], item.get('url', ''))}</b>"]
+        if item.get("byline"):
+            parts.append(f"<i>{_esc(item['byline'])}</i>")
+        if item.get("summary"):
+            parts.append("\n" + markdown_to_telegram_html(item["summary"]))
+        if with_comments and item.get("comments"):
+            parts.append("")
+            for c in item["comments"]:
+                link = f" {_link('↗', c['url'])}" if c.get("url") else ""
+                parts.append(f"💬 {_esc(c['text'])}{link}")
+        return "\n".join(parts)
+
+    html = build(True)
+    if len(html) > _FEED_MAX_TEXT:
+        html = build(False)
+    if len(html) > _FEED_MAX_TEXT:
+        html = f"<b>{_link(item['title'], item.get('url', ''))}</b>\n\n{_esc(item.get('summary', '')[:3000])}"
+
+    plain = [f"Title: {item['title']}"]
+    for label, key in (("Section", "section"), ("URL", "url"), ("By", "byline"), ("Summary", "summary")):
+        if item.get(key):
+            plain.append(f"{label}: {item[key]}")
+    if item.get("comments"):
+        plain.append("Notable comments:")
+        plain += [f"- {c['text']} ({c.get('url', '')})" for c in item["comments"]]
+    if item.get("sources"):
+        plain.append("Sources: " + ", ".join(f"{s['name']} ({s.get('url', '')})" for s in item["sources"]))
+    return html, "\n".join(plain)
+
+
+def render_feed_more(items: list[dict], title: str) -> tuple[list[str], str]:
+    """(HTML chunks, plain text) for the single message listing the overflow."""
+    lines = [f"<b>📚 More from {_esc(title or 'this feed')}</b>"]
+    plain = [f"More items from {title or 'this feed'}:"]
+    section = None
+    for n, item in enumerate(items, 1):
+        if item.get("section", "") != section:
+            section = item.get("section", "")
+            if section:
+                lines += ["", f"<b>{_esc(section)}</b>"]
+        lines.append(f"{n}. {_link(item['title'], item.get('url', ''))}")
+        plain.append(f"{n}. {item['title']} ({item.get('url', '')})"
+                     + (f" — {item['summary']}" if item.get("summary") else ""))
+    return _split_text("\n".join(lines)), "\n".join(plain)
 SCHEDULER_POLL_SECS = 5
 
 
@@ -385,6 +486,7 @@ class BotInstance:
         verbose: bool = True,
         multi_session: bool = False,
         daily_session: bool = False,
+        default_chat_id: int | None = None,
     ):
         self.name = name
         self.token = token
@@ -396,6 +498,7 @@ class BotInstance:
         self.verbose = verbose
         self.multi_session = multi_session
         self.daily_session = daily_session
+        self.default_chat_id = default_chat_id   # where a feed posted from outside the bot goes
 
         base = Path(__file__).parent
         self.sessions_file = base / f"sessions_{name}.json"
@@ -408,6 +511,10 @@ class BotInstance:
         self._app: Application | None = None
 
         self.jobs = tgjobs.JobStore(name, base)
+        self.outbox = tgjobs.Outbox(name, base)
+        self.feed_file = base / f"feed_{name}.json"
+        self._feed: dict | None = None
+        self._feed_lock = asyncio.Lock()      # one feed at a time, so feeds don't interleave
         self._running_jobs: set[str] = set()
         self._job_held: set[tuple[int, str]] = set()   # session locks held by a scheduled job
         self._tasks: set[asyncio.Task] = set()
@@ -786,7 +893,12 @@ class BotInstance:
 
     async def _run_with_lock(self, update: Update, chat_id: int, text: str) -> None:
         """Acquire the appropriate lock and invoke Claude."""
-        session_key = self.resolve_session_key(chat_id, update.message) if self.multi_session else None
+        reply = update.message.reply_to_message
+        feed_msg = reply.message_id if reply and self._feed_entry(chat_id, reply.message_id) else None
+        if feed_msg:
+            session_key = self._feed_session(chat_id, feed_msg)
+        else:
+            session_key = self.resolve_session_key(chat_id, update.message) if self.multi_session else None
         lock = self.get_session_lock(chat_id, session_key)
         # A scheduled job holding the session is not the user's doing: queue
         # behind it instead of telling them to wait.
@@ -794,6 +906,8 @@ class BotInstance:
             if await _check_busy(lock, update, session_key):
                 return
         async with lock:
+            if feed_msg:
+                text = self._feed_prompt(chat_id, feed_msg, session_key, text)
             await self._invoke_claude(
                 update.message.chat, chat_id, text, session_key, quote_id=update.message.message_id
             )
@@ -817,6 +931,189 @@ class BotInstance:
                 self._log.info(f"Job {job['id']} ({job['prompt']!r}) expired or too late, dropped")
             for job in due:
                 self._spawn(self._run_job(job))
+            try:
+                feeds = self.outbox.claim() if self.outbox.dir.is_dir() else []
+            except Exception:
+                self._log.exception("Scheduler: could not read the outbox")
+                feeds = []
+            for path in feeds:
+                self._spawn(self._post_feed(path))
+
+    # --- Feeds (see tgjobs.py post) ---
+
+    def _feed_store(self) -> dict:
+        """{chat_id: {msg_id: entry}} for feed messages, kept in feed_{name}.json."""
+        if self._feed is None:
+            try:
+                self._feed = json.loads(self.feed_file.read_text())
+            except FileNotFoundError:
+                self._feed = {}
+            except (json.JSONDecodeError, OSError):
+                self._log.warning("Failed to read feed file, starting fresh")
+                self._feed = {}
+        return self._feed
+
+    def _save_feed_store(self) -> None:
+        tmp = self.feed_file.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self._feed_store(), indent=2))
+        tmp.rename(self.feed_file)
+
+    def _remember_feed_message(self, chat_id: int, msg_id: int, title: str, text: str, url: str = "") -> None:
+        chat = self._feed_store().setdefault(str(chat_id), {})
+        chat[str(msg_id)] = {"feed": title, "text": text, "url": url, "session": None, "opened": False}
+        for old in sorted(chat, key=int)[:-FEED_KEEP]:
+            del chat[old]
+        self._save_feed_store()
+
+    def _sent_links(self, chat_id: int) -> dict:
+        """{normalized url: date sent} for this chat, pruned to FEED_DEDUP_DAYS."""
+        links = self._feed_store().setdefault("sent_links", {}).setdefault(str(chat_id), {})
+        cutoff = (dt.date.today() - dt.timedelta(days=FEED_DEDUP_DAYS)).isoformat()
+        for url in [u for u, day in links.items() if day < cutoff]:
+            del links[url]
+        return links
+
+    def _drop_recent_links(self, chat_id: int, items: list[dict]) -> tuple[list[dict], list[dict]]:
+        """Split items into (new, repeats): a repeat's link was sent recently,
+        or earlier in this same feed."""
+        seen = set(self._sent_links(chat_id))
+        new, repeats = [], []
+        for item in items:
+            key = normalize_url(item["url"]) if item.get("url") else None
+            if key and key in seen:
+                repeats.append(item)
+                continue
+            if key:
+                seen.add(key)
+            new.append(item)
+        return new, repeats
+
+    def _mark_links_sent(self, chat_id: int, items: list[dict]) -> None:
+        links = self._sent_links(chat_id)
+        today = dt.date.today().isoformat()
+        for item in items:
+            if item.get("url"):
+                links[normalize_url(item["url"])] = today
+        self._save_feed_store()
+
+    def _feed_entry(self, chat_id: int, msg_id: int) -> dict | None:
+        return self._feed_store().get(str(chat_id), {}).get(str(msg_id))
+
+    def _feed_session(self, chat_id: int, msg_id: int) -> str | None:
+        """Session for replies to a feed message: its own, made on first use."""
+        if not self.multi_session:
+            return None
+        entry = self._feed_entry(chat_id, msg_id)
+        if entry.get("session") not in self._get_chat_data(chat_id)["sessions"]:
+            entry["session"] = self.create_new_session(chat_id, activate=False)
+            self._save_feed_store()
+        return entry["session"]
+
+    def _feed_prompt(self, chat_id: int, msg_id: int, session_key: str | None, text: str) -> str:
+        """Prefix the item's content the first time its session hears about it."""
+        entry = self._feed_entry(chat_id, msg_id)
+        if self.multi_session:
+            fresh = not self.get_session_uuid(chat_id, session_key)
+        else:
+            fresh = not entry.get("opened")
+            entry["opened"] = True
+            self._save_feed_store()
+        if not fresh:
+            return text
+        source = f" from {entry['feed']}" if entry.get("feed") else ""
+        return (
+            f"I'm replying to this item{source}, which you posted to me in Telegram:\n\n"
+            f"{entry['text']}\n\n---\n\n{text}"
+        )
+
+    async def _send_feed_html(
+        self, chat_id: int, html: str, notify: bool, preview_url: str = "", markup=None
+    ) -> Message:
+        """Send one feed message, waiting out Telegram's flood limit if hit."""
+        preview = (
+            LinkPreviewOptions(url=preview_url) if preview_url else LinkPreviewOptions(is_disabled=True)
+        )
+        for _ in range(3):
+            try:
+                return await _retry_on_network_error(
+                    lambda: self._app.bot.send_message(
+                        chat_id, html, parse_mode="HTML", link_preview_options=preview,
+                        disable_notification=not notify, reply_markup=markup,
+                    )
+                )
+            except RetryAfter as e:
+                wait = e.retry_after.total_seconds() if isinstance(e.retry_after, dt.timedelta) else e.retry_after
+                self._log.warning(f"Feed: flood limit, waiting {wait}s")
+                await asyncio.sleep(wait + 1)
+            except BadRequest as e:
+                self._log.warning(f"Feed: HTML rejected ({e}), sending as plain text")
+                plain = re.sub(r"<[^>]+>", "", html)
+                return await _retry_on_network_error(
+                    lambda: self._app.bot.send_message(
+                        chat_id, html_mod.unescape(plain), link_preview_options=preview,
+                        disable_notification=not notify, reply_markup=markup,
+                    )
+                )
+        raise RuntimeError("Feed: still flood-limited after 3 waits")
+
+    async def _post_feed(self, path: Path) -> None:
+        """Post a claimed outbox file: header, then one message per item, then the rest."""
+        async with self._feed_lock:
+            try:
+                payload = json.loads(path.read_text())
+                feed = tgjobs.validate_feed(payload["feed"])
+                chat_id = payload.get("chat_id") or self.default_chat_id
+                if not chat_id:
+                    raise ValueError("no chat_id and the bot has no authorized user")
+            except Exception:
+                self._log.exception(f"Feed {path.name}: unreadable, kept as .failed")
+                path.rename(path.with_suffix(".failed"))
+                return
+
+            items, repeats = self._drop_recent_links(chat_id, feed["items"] + feed["more"])
+            if repeats:
+                self._log.info(f"Feed {path.name}: skipped {len(repeats)} link(s) sent in the last {FEED_DEDUP_DAYS} days")
+            # Repeats free up places in the top items, so promote from "more".
+            top = len(feed["items"])
+            items, more = items[:min(top, FEED_MAX_ITEMS)], items[min(top, FEED_MAX_ITEMS):]
+            title = feed["title"]
+            self._log.info(f"Feed {path.name}: posting {len(items)} item(s) + {len(more)} more to chat {chat_id}")
+            sent = 0
+            try:
+                if feed["header"]:
+                    header = f"**{title}**\n\n{feed['header']}" if title else feed["header"]
+                    for chunk in _split_text(header):
+                        msg = await self._send_feed_html(chat_id, markdown_to_telegram_html(chunk), notify=True)
+                        self._remember_feed_message(chat_id, msg.message_id, title, feed["header"])
+                        await asyncio.sleep(FEED_SEND_GAP)
+                for item in items:
+                    html, plain = render_feed_item(item)
+                    url = item.get("url", "")
+                    markup = None
+                    if url:
+                        markup = InlineKeyboardMarkup(
+                            [[InlineKeyboardButton(FEED_SUMMARIZE_LABEL, callback_data="feed:sum")]]
+                        )
+                    msg = await self._send_feed_html(
+                        chat_id, html, notify=not feed["header"] and sent == 0, preview_url=url, markup=markup,
+                    )
+                    self._remember_feed_message(chat_id, msg.message_id, title, plain, url)
+                    self._mark_links_sent(chat_id, [item])
+                    sent += 1
+                    await asyncio.sleep(FEED_SEND_GAP)
+                if more:
+                    chunks, plain = render_feed_more(more, title)
+                    for chunk in chunks:
+                        msg = await self._send_feed_html(chat_id, chunk, notify=False)
+                        self._remember_feed_message(chat_id, msg.message_id, title, plain)
+                        await asyncio.sleep(FEED_SEND_GAP)
+                    self._mark_links_sent(chat_id, more)
+            except Exception:
+                self._log.exception(f"Feed {path.name}: failed after {sent} item(s), kept as .failed")
+                path.rename(path.with_suffix(".failed"))
+                return
+            path.unlink()
+            self._log.info(f"Feed {path.name}: done")
 
     async def _run_job(self, job: dict) -> None:
         """Send a job's prompt to Claude and post the reply, unless it is silent."""
@@ -1108,6 +1405,28 @@ class BotInstance:
                 async with lock:
                     await bot._invoke_claude(query.message.chat, chat_id, label, session_key, quote_id=msg_id)
 
+            elif kind == "feed":
+                # "Read & summarize" under a feed item: ask in that item's session.
+                msg_id = query.message.message_id
+                entry = bot._feed_entry(chat_id, msg_id)
+                if not entry or not entry.get("url"):
+                    await query.answer("This item has expired.")
+                    return
+                session_key = bot._feed_session(chat_id, msg_id)
+                lock = bot.get_session_lock(chat_id, session_key)
+                if lock.locked() and (chat_id, session_key or "_") not in bot._job_held:
+                    await query.answer("Still working on this item. Try again in a moment.")
+                    return
+                await query.answer("Reading…")
+                try:
+                    await query.edit_message_reply_markup(None)
+                except BadRequest:
+                    pass
+                async with lock:
+                    prompt = FEED_SUMMARIZE_PROMPT.format(url=entry["url"])
+                    prompt = bot._feed_prompt(chat_id, msg_id, session_key, prompt)
+                    await bot._invoke_claude(query.message.chat, chat_id, prompt, session_key, quote_id=msg_id)
+
             else:
                 await query.answer()
 
@@ -1204,6 +1523,11 @@ class BotInstance:
             self._log.warning("Failed to register commands (network), will retry later")
             asyncio.create_task(self._retry_set_commands(all_commands))
 
+        for path in self.outbox.stale() if self.outbox.dir.is_dir() else []:
+            # Claimed by a run that stopped mid-post; reposting would duplicate.
+            self._log.warning(f"Feed {path.name}: interrupted by a restart, kept as .failed")
+            path.rename(path.with_suffix(".failed"))
+
         await app.updater.start_polling(drop_pending_updates=True)
         await app.start()
         self._sched_task = asyncio.create_task(self._scheduler_loop())
@@ -1269,7 +1593,8 @@ def load_config() -> list[BotInstance]:
             sys.exit(1)
 
         working_dir = bot_cfg.get("working_dir", ".")
-        authorized = set(bot_cfg.get("authorized_user_ids", []))
+        authorized_list = list(bot_cfg.get("authorized_user_ids", []))
+        authorized = set(authorized_list)
 
         claude_timeout = bot_cfg.get("claude_timeout", default_claude_timeout)
         allowed_tools = bot_cfg.get("allowed_tools", BotInstance.DEFAULT_ALLOWED_TOOLS)
@@ -1288,6 +1613,7 @@ def load_config() -> list[BotInstance]:
             verbose=verbose,
             multi_session=multi_session,
             daily_session=daily_session,
+            default_chat_id=bot_cfg.get("feed_chat_id") or (authorized_list[0] if authorized_list else None),
         ))
 
     return instances

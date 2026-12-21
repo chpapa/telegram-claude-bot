@@ -8,3 +8,6 @@ jobs_*.json
 jobs_*.lock
 jobs_*.tmp
 logs/
+outbox_*/
+feed_*.json
+feed_*.tmp

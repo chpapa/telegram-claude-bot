@@ -15,6 +15,18 @@ bots:
     # verbose: true                    # Set to false to suppress tool-usage status messages
     # multi_session: true              # Enable multiple sessions per chat via reply threading
     # daily_session: true              # With multi_session: the first plain message of a new day (from 04:00) starts a fresh session
+    # feed_chat_id: 123456789          # Chat for feeds posted from outside the bot (tgjobs.py post --bot NAME). Defaults to the first authorized user
+
+  # A feed bot: something outside the bot (e.g. a cron job) runs
+  #   tgjobs.py post --bot brief --file feed.json
+  # and each item arrives as its own message. Reply to one, or tap "Read & summarize",
+  # to start a session about that item.
+  # - name: brief
+  #   token: "345678:MNO-PQR..."
+  #   authorized_user_ids: [123456789]
+  #   working_dir: /home/me/notes
+  #   multi_session: true              # needed for one session per item
+  #   verbose: false
 
   # Add more bots by uncommenting and filling in:
   # - name: code
